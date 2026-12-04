@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="NuGetDependencyReviewer/NuGetDependencyReviewer.csproj" />
+  <Project Path="SampleProject/SampleProject.csproj" />
+</Solution>
