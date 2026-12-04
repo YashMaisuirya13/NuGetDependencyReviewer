@@ -1,4 +1,5 @@
-﻿using System;
+﻿using NuGetDependencyReviewer.Models.Enums;
+using System;
 using System.Collections.Generic;
 using System.Text;
 
@@ -9,6 +10,8 @@ namespace NuGetDependencyReviewer.Models
         public string PackageName { get; set; } = string.Empty;
         public string InstalledVersion { get; set; } = string.Empty;
         public string? LatestVersion { get; set; }
-        public bool IsOutdated { get; set; }
+        public UpdateType UpdateType { get; set; } = UpdateType.UpToDate;
+        public DependencyRisk Risk { get; set; } = DependencyRisk.Low;
+        public bool IsOutdated => UpdateType != UpdateType.UpToDate;
     }
 }
