@@ -13,5 +13,9 @@ namespace NuGetDependencyReviewer.Models
         public UpdateType UpdateType { get; set; } = UpdateType.UpToDate;
         public DependencyRisk Risk { get; set; } = DependencyRisk.Low;
         public bool IsOutdated => UpdateType != UpdateType.UpToDate;
+        public string? ProjectUrl { get; set; }
+        public string? RepositoryUrl { get; set; }
+        public string? ReleaseNotes { get; set; }
+        public string? NuGetPackageUrl { get; set; }
     }
 }

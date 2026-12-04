@@ -1,5 +1,4 @@
 using NuGetDependencyReviewer.Models;
-using System;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,12 +12,22 @@ namespace NuGetDependencyReviewer.Services.IServices
     public interface IAIDependencyReviewAgent
     {
         /// <summary>
-        /// Analyzes a dependency review result using an AI model.
+        /// Analyzes a dependency review result using an AI model and returns a formatted report.
         /// </summary>
         /// <param name="reviewResult">The dependency review results to analyze</param>
         /// <param name="cancellationToken">Cancellation token for async operations</param>
         /// <returns>AI-generated analysis and recommendations</returns>
         Task<string> AnalyzeReviewResultAsync(
+            DependencyReviewResult reviewResult,
+            CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Analyzes a dependency review result and returns structured, deterministically verified claims and evidence.
+        /// </summary>
+        /// <param name="reviewResult">The dependency review results to analyze</param>
+        /// <param name="cancellationToken">Cancellation token for async operations</param>
+        /// <returns>Structured evidence-aware review result</returns>
+        Task<EvidenceAwareReviewResult> AnalyzeReviewWithEvidenceAsync(
             DependencyReviewResult reviewResult,
             CancellationToken cancellationToken = default);
 
@@ -33,4 +42,3 @@ namespace NuGetDependencyReviewer.Services.IServices
             CancellationToken cancellationToken = default);
     }
 }
-

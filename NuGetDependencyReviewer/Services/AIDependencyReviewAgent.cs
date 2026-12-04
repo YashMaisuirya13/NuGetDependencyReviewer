@@ -1,8 +1,10 @@
 using NuGetDependencyReviewer.Models;
+using NuGetDependencyReviewer.Models.Enums;
 using NuGetDependencyReviewer.Models.GeminiApi;
 using NuGetDependencyReviewer.Services.Configuration;
 using NuGetDependencyReviewer.Services.IServices;
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -16,8 +18,8 @@ namespace NuGetDependencyReviewer.Services
 {
     /// <summary>
     /// AI-powered dependency review agent using Google Gemini API.
-    /// Analyzes dependency review results with AI assistance to provide
-    /// intelligent insights and recommendations.
+    /// Analyzes dependency review results with AI assistance and deterministically
+    /// verifies claims against scanner facts and retrieved documentation sources.
     /// </summary>
     public class AIDependencyReviewAgent : IAIDependencyReviewAgent
     {
@@ -45,17 +47,54 @@ namespace NuGetDependencyReviewer.Services
         }
 
         /// <summary>
-        /// Generates AI-powered analysis for a single dependency review result.
+        /// Generates a formatted, evidence-aware AI analysis for a dependency review result.
         /// </summary>
         public async Task<string> AnalyzeReviewResultAsync(
+            DependencyReviewResult reviewResult,
+            CancellationToken cancellationToken = default)
+        {
+            var structured = await AnalyzeReviewWithEvidenceAsync(reviewResult, cancellationToken);
+            return FormatEvidenceAwareReport(structured);
+        }
+
+        /// <summary>
+        /// Generates an evidence-aware analysis with deterministically verified claims.
+        /// </summary>
+        public async Task<EvidenceAwareReviewResult> AnalyzeReviewWithEvidenceAsync(
             DependencyReviewResult reviewResult,
             CancellationToken cancellationToken = default)
         {
             if (reviewResult == null)
                 throw new ArgumentNullException(nameof(reviewResult));
 
-            var prompt = _promptBuilder.BuildPrompt(reviewResult);
-            return await GenerateReviewAsync(prompt, cancellationToken);
+            var prompt = _promptBuilder.BuildEvidenceAwarePrompt(reviewResult);
+            var rawJson = await GenerateReviewAsync(prompt, responseMimeType: "application/json", cancellationToken);
+
+            var aiResponse = ParseAiEvidenceResponse(rawJson);
+            var officialDocUrls = BuildOfficialDocAllowlist(reviewResult);
+
+            var result = new EvidenceAwareReviewResult
+            {
+                UpgradeStrategy = aiResponse.UpgradeStrategy ?? new List<string>(),
+                TestingActivities = aiResponse.TestingActivities ?? new List<string>()
+            };
+
+            // 1. Add deterministic facts verified by the scanner
+            result.Claims.AddRange(BuildScannerFacts(reviewResult));
+
+            // 2. Assign classification and verification deterministically in the application
+            if (aiResponse.Claims != null)
+            {
+                foreach (var aiClaim in aiResponse.Claims)
+                {
+                    if (string.IsNullOrWhiteSpace(aiClaim.Claim))
+                        continue;
+
+                    result.Claims.Add(VerifyAiClaim(aiClaim, officialDocUrls));
+                }
+            }
+
+            return result;
         }
 
         /// <summary>
@@ -68,7 +107,194 @@ namespace NuGetDependencyReviewer.Services
             if (string.IsNullOrWhiteSpace(prompt))
                 throw new ArgumentException("Prompt cannot be null or empty", nameof(prompt));
 
-            return await GenerateReviewAsync(prompt, cancellationToken);
+            return await GenerateReviewAsync(prompt, responseMimeType: null, cancellationToken);
+        }
+
+        private static List<ClassifiedClaim> BuildScannerFacts(DependencyReviewResult reviewResult)
+        {
+            var facts = new List<ClassifiedClaim>();
+
+            foreach (var dep in reviewResult.Dependencies)
+            {
+                var claimText = dep.IsOutdated
+                    ? $"{dep.PackageName} {dep.InstalledVersion} -> {dep.LatestVersion} is a {dep.UpdateType} update ({dep.Risk} risk)."
+                    : $"{dep.PackageName} {dep.InstalledVersion} is up to date ({dep.Risk} risk).";
+
+                facts.Add(new ClassifiedClaim
+                {
+                    PackageName = dep.PackageName,
+                    Claim = claimText,
+                    Classification = ClaimClassification.ConfirmedByScanner,
+                    Reasoning = "Observed deterministically by NuGetDependencyScanner and DependencyRiskAnalyzer.",
+                    Evidence = new ReviewEvidence
+                    {
+                        Claim = claimText,
+                        SourceUrl = dep.NuGetPackageUrl ?? "",
+                        SourceType = "Scanner",
+                        Verified = true
+                    }
+                });
+            }
+
+            foreach (var vuln in reviewResult.Vulnerabilities)
+            {
+                var claimText = $"{vuln.PackageName} has a {vuln.Severity} vulnerability affecting {vuln.AffectedVersionRange}.";
+                facts.Add(new ClassifiedClaim
+                {
+                    PackageName = vuln.PackageName,
+                    Claim = claimText,
+                    Classification = ClaimClassification.ConfirmedByScanner,
+                    Reasoning = "Matched against NuGet VulnerabilityInfo/6.7.0 advisory data.",
+                    Evidence = new ReviewEvidence
+                    {
+                        Claim = claimText,
+                        SourceUrl = vuln.AdvisoryUrl,
+                        SourceType = "NuGetAdvisory",
+                        Verified = true
+                    }
+                });
+            }
+
+            return facts;
+        }
+
+        /// <summary>
+        /// Collects only official documentation / advisory URLs backed by retrieved release notes or advisories.
+        /// NuGetPackageUrl (nuget.org package page) is intentionally excluded because it is a registry link,
+        /// not official release documentation.
+        /// </summary>
+        private static Dictionary<string, string> BuildOfficialDocAllowlist(DependencyReviewResult reviewResult)
+        {
+            var officialDocs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var dep in reviewResult.Dependencies)
+            {
+                if (!string.IsNullOrWhiteSpace(dep.ReleaseNotes) && !string.IsNullOrWhiteSpace(dep.ProjectUrl))
+                    officialDocs.TryAdd(dep.ProjectUrl, "ReleaseNotes");
+            }
+
+            foreach (var vuln in reviewResult.Vulnerabilities)
+            {
+                if (!string.IsNullOrWhiteSpace(vuln.AdvisoryUrl))
+                    officialDocs.TryAdd(vuln.AdvisoryUrl, "NuGetAdvisory");
+            }
+
+            return officialDocs;
+        }
+
+        private static ClassifiedClaim VerifyAiClaim(AiClaimDto dto, Dictionary<string, string> officialDocUrls)
+        {
+            var candidateUrl = dto.SourceUrl?.Trim() ?? "";
+            string? officialSourceType = null;
+            var hasOfficialDoc = !string.IsNullOrWhiteSpace(candidateUrl)
+                && officialDocUrls.TryGetValue(candidateUrl, out officialSourceType);
+
+            ClaimClassification classification;
+            bool verified;
+            string sourceUrl;
+            string sourceType;
+
+            if (string.Equals(dto.ClaimType, "DocumentationClaim", StringComparison.OrdinalIgnoreCase))
+            {
+                if (hasOfficialDoc)
+                {
+                    classification = ClaimClassification.VerifiedByOfficialDocumentation;
+                    verified = true;
+                    sourceUrl = candidateUrl;
+                    sourceType = officialSourceType!;
+                }
+                else
+                {
+                    // No retrieved official release notes or advisory URL backs this claim.
+                    classification = ClaimClassification.UnknownRequiresInvestigation;
+                    verified = false;
+                    sourceUrl = "";
+                    sourceType = "InsufficientEvidence";
+                }
+            }
+            else if (string.Equals(dto.ClaimType, "AIInference", StringComparison.OrdinalIgnoreCase))
+            {
+                classification = ClaimClassification.AIInference;
+                verified = false;
+                sourceUrl = "";
+                sourceType = "AIInference";
+            }
+            else
+            {
+                classification = ClaimClassification.UnknownRequiresInvestigation;
+                verified = false;
+                sourceUrl = "";
+                sourceType = "InsufficientEvidence";
+            }
+
+            return new ClassifiedClaim
+            {
+                PackageName = dto.PackageName ?? "",
+                Claim = dto.Claim ?? "",
+                Classification = classification,
+                Reasoning = dto.Reasoning ?? "",
+                Evidence = new ReviewEvidence
+                {
+                    Claim = dto.Claim ?? "",
+                    SourceUrl = sourceUrl,
+                    SourceType = sourceType,
+                    Verified = verified
+                }
+            };
+        }
+
+        private AiEvidenceResponseDto ParseAiEvidenceResponse(string rawJson)
+        {
+            var cleaned = rawJson.Trim();
+            if (cleaned.StartsWith("```", StringComparison.Ordinal))
+            {
+                var firstNewline = cleaned.IndexOf('\n');
+                var lastFence = cleaned.LastIndexOf("```", StringComparison.Ordinal);
+                if (firstNewline >= 0 && lastFence > firstNewline)
+                    cleaned = cleaned[(firstNewline + 1)..lastFence].Trim();
+            }
+
+            return JsonSerializer.Deserialize<AiEvidenceResponseDto>(cleaned, _jsonOptions)
+                ?? throw new InvalidOperationException("Failed to deserialize structured AI review response.");
+        }
+
+        private static string FormatEvidenceAwareReport(EvidenceAwareReviewResult result)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("CLAIMS & EVIDENCE:");
+            sb.AppendLine(new string('-', 80));
+
+            foreach (var item in result.Claims)
+            {
+                var badge = item.Evidence.Verified ? "[VERIFIED]" : "[UNVERIFIED]";
+                sb.AppendLine($"{badge} [{item.Classification}] ({item.PackageName}) {item.Claim}");
+                if (!string.IsNullOrWhiteSpace(item.Reasoning))
+                    sb.AppendLine($"   Reason: {item.Reasoning}");
+                if (!string.IsNullOrWhiteSpace(item.Evidence.SourceUrl))
+                    sb.AppendLine($"   Source ({item.Evidence.SourceType}): {item.Evidence.SourceUrl}");
+                else
+                    sb.AppendLine($"   SourceType: {item.Evidence.SourceType}");
+            }
+
+            if (result.UpgradeStrategy.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("RECOMMENDED UPGRADE STRATEGY:");
+                sb.AppendLine(new string('-', 80));
+                for (int i = 0; i < result.UpgradeStrategy.Count; i++)
+                    sb.AppendLine($"{i + 1}. {result.UpgradeStrategy[i]}");
+            }
+
+            if (result.TestingActivities.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("SUGGESTED TESTING ACTIVITIES:");
+                sb.AppendLine(new string('-', 80));
+                foreach (var test in result.TestingActivities)
+                    sb.AppendLine($"- {test}");
+            }
+
+            return sb.ToString();
         }
 
         /// <summary>
@@ -76,6 +302,7 @@ namespace NuGetDependencyReviewer.Services
         /// </summary>
         private async Task<string> GenerateReviewAsync(
             string prompt,
+            string? responseMimeType,
             CancellationToken cancellationToken)
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -83,7 +310,7 @@ namespace NuGetDependencyReviewer.Services
 
             try
             {
-                var request = BuildGeminiRequest(prompt);
+                var request = BuildGeminiRequest(prompt, responseMimeType);
                 var requestJson = JsonSerializer.Serialize(request, _jsonOptions);
                 var url = $"{_options.BaseUrl.TrimEnd('/')}/models/{_options.Model}:generateContent";
 
@@ -167,7 +394,7 @@ namespace NuGetDependencyReviewer.Services
         /// <summary>
         /// Builds a Gemini API request from the prompt.
         /// </summary>
-        private GeminiGenerateContentRequest BuildGeminiRequest(string prompt)
+        private GeminiGenerateContentRequest BuildGeminiRequest(string prompt, string? responseMimeType)
         {
             return new GeminiGenerateContentRequest
             {
@@ -187,9 +414,26 @@ namespace NuGetDependencyReviewer.Services
                     Temperature = _options.Temperature,
                     TopP = _options.TopP,
                     TopK = _options.TopK,
-                    MaxOutputTokens = _options.MaxOutputTokens
+                    MaxOutputTokens = _options.MaxOutputTokens,
+                    ResponseMimeType = responseMimeType
                 }
             };
+        }
+
+        private sealed class AiEvidenceResponseDto
+        {
+            public List<AiClaimDto>? Claims { get; set; }
+            public List<string>? UpgradeStrategy { get; set; }
+            public List<string>? TestingActivities { get; set; }
+        }
+
+        private sealed class AiClaimDto
+        {
+            public string? PackageName { get; set; }
+            public string? Claim { get; set; }
+            public string? ClaimType { get; set; }
+            public string? SourceUrl { get; set; }
+            public string? Reasoning { get; set; }
         }
     }
 }

@@ -1,8 +1,22 @@
 ﻿using NuGetDependencyReviewer.Services;
 using NuGetDependencyReviewer.Services.Configuration;
+using NuGetDependencyReviewer.Services.IServices;
+using System.Net;
 
 string path = @"C:\Yash\STUFF\Repos\NuGetDependencyReviewer\SampleProject\SampleProject.csproj";
-var scanner = new NuGetDependencyScanner(path);
+
+// Pure DI composition root with a single shared HttpClient
+using var handler = new HttpClientHandler
+{
+    AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+};
+using var httpClient = new HttpClient(handler);
+
+INugetPackageService packageService = new NugetPackageService(httpClient);
+IDependencyRiskAnalyzer riskAnalyzer = new DependencyRiskAnalyzer();
+IPackageEvidenceCollector evidenceCollector = new PackageEvidenceCollector(packageService);
+
+var scanner = new NuGetDependencyScanner(path, packageService, riskAnalyzer, evidenceCollector);
 
 // Step 1: Review the dependencies
 Console.WriteLine("🔍 Analyzing dependencies...\n");
@@ -20,7 +34,7 @@ Console.WriteLine("AI DEPENDENCY REVIEW PROMPT");
 Console.WriteLine(new string('=', 80) + "\n");
 
 var promptBuilder = new DependencyReviewPromptBuilder();
-var prompt = promptBuilder.BuildPrompt(reviewResult);
+var prompt = promptBuilder.BuildEvidenceAwarePrompt(reviewResult);
 Console.WriteLine(prompt);
 
 Console.WriteLine("\n" + new string('=', 80));
@@ -47,10 +61,7 @@ else
         TopK = 40
     };
 
-    // Create HTTP client for Gemini API
-    using var httpClient = new HttpClient();
-
-    // Create AI agent
+    // Create AI agent (reusing shared HttpClient)
     var aiAgent = new AIDependencyReviewAgent(httpClient, promptBuilder, geminiOptions);
 
     try

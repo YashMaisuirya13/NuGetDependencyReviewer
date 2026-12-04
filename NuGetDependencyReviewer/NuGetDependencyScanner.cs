@@ -1,6 +1,10 @@
 ﻿using NuGetDependencyReviewer.Models;
-using NuGetDependencyReviewer.Services;
 using NuGetDependencyReviewer.Services.IServices;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml.Linq;
 
 public class NuGetDependencyScanner
@@ -9,26 +13,37 @@ public class NuGetDependencyScanner
     private readonly XDocument doc;
     private readonly INugetPackageService nugetPackageService;
     private readonly IDependencyRiskAnalyzer riskAnalyzer;
+    private readonly IPackageEvidenceCollector evidenceCollector;
 
-    public NuGetDependencyScanner(string path)
+    public NuGetDependencyScanner(
+        string path,
+        INugetPackageService nugetPackageService,
+        IDependencyRiskAnalyzer riskAnalyzer,
+        IPackageEvidenceCollector evidenceCollector)
     {
-        csprojPath = path;
+        csprojPath = path ?? throw new ArgumentNullException(nameof(path));
+        this.nugetPackageService = nugetPackageService ?? throw new ArgumentNullException(nameof(nugetPackageService));
+        this.riskAnalyzer = riskAnalyzer ?? throw new ArgumentNullException(nameof(riskAnalyzer));
+        this.evidenceCollector = evidenceCollector ?? throw new ArgumentNullException(nameof(evidenceCollector));
         doc = XDocument.Load(csprojPath);
-        nugetPackageService = new NugetPackageService();
-        riskAnalyzer = new DependencyRiskAnalyzer();
     }
 
-    public async Task<DependencyReviewResult> ReviewAsync()
+    public async Task<DependencyReviewResult> ReviewAsync(CancellationToken cancellationToken = default)
     {
         var result = new DependencyReviewResult();
 
         // Step 1: Read packages from project file
         var packages = ReadPackages();
 
-        // Step 2: Fetch latest versions and analyze each package
+        // Step 2: Collect package evidence, versions, vulnerabilities, and risk
         foreach (var pkg in packages)
         {
-            var latestVersion = await nugetPackageService.GetLatestVersionAsync(pkg.PackageName) ?? "N/A";
+            var evidence = await evidenceCollector.CollectEvidenceAsync(
+                pkg.PackageName,
+                pkg.InstalledVersion,
+                cancellationToken);
+
+            var latestVersion = evidence.LatestVersion;
             var updateType = nugetPackageService.GetUpdateType(pkg.InstalledVersion, latestVersion);
 
             var dependency = new NugetDependency
@@ -36,17 +51,25 @@ public class NuGetDependencyScanner
                 PackageName = pkg.PackageName,
                 InstalledVersion = pkg.InstalledVersion,
                 LatestVersion = latestVersion,
-                UpdateType = updateType
+                UpdateType = updateType,
+                ProjectUrl = evidence.ProjectUrl,
+                RepositoryUrl = evidence.RepositoryUrl,
+                ReleaseNotes = evidence.ReleaseNotes,
+                NuGetPackageUrl = evidence.NuGetPackageUrl
             };
 
             // Step 4: Check vulnerabilities for this package
-            var findings = await nugetPackageService.GetVulnerabilitiesAsync(pkg.PackageName, pkg.InstalledVersion);
+            var findings = await nugetPackageService.GetVulnerabilitiesAsync(
+                pkg.PackageName,
+                pkg.InstalledVersion,
+                cancellationToken);
             result.Vulnerabilities.AddRange(findings);
 
             // Step 3: Analyze risk based on vulnerabilities and update type
             dependency.Risk = riskAnalyzer.AnalyzeRisk(dependency, findings);
 
             result.Dependencies.Add(dependency);
+            result.PackageEvidences.Add(evidence);
         }
 
         return result;
@@ -104,6 +127,22 @@ public class NuGetDependencyScanner
         else
         {
             Console.WriteLine("No known vulnerabilities found.");
+        }
+
+        if (result.PackageEvidences.Any())
+        {
+            Console.WriteLine();
+            Console.WriteLine("COLLECTED PACKAGE EVIDENCE & SOURCE URLS");
+            Console.WriteLine(new string('-', 60));
+
+            foreach (var ev in result.PackageEvidences)
+            {
+                Console.WriteLine($"{ev.PackageId} ({ev.InstalledVersion} -> {ev.LatestVersion})");
+                Console.WriteLine($"  NuGet URL:      {ev.NuGetPackageUrl ?? "N/A"}");
+                Console.WriteLine($"  Project URL:    {ev.ProjectUrl ?? "N/A"}");
+                Console.WriteLine($"  Repository URL: {ev.RepositoryUrl ?? "N/A"}");
+                Console.WriteLine($"  Release Notes:  {(string.IsNullOrWhiteSpace(ev.ReleaseNotes) ? "Not provided" : "Available")}");
+            }
         }
         Console.WriteLine();
     }

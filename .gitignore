@@ -3,3 +3,5 @@
 /NuGetDependencyReviewer/obj
 /SampleProject/bin
 /SampleProject/obj
+/NuGetDependencyReviewer.Tests/bin
+/NuGetDependencyReviewer.Tests/obj

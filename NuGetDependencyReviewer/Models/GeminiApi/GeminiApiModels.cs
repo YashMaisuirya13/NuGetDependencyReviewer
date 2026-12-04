@@ -189,5 +189,8 @@ namespace NuGetDependencyReviewer.Models.GeminiApi
 
         [JsonPropertyName("candidateCount")]
         public int CandidateCount { get; set; } = 1;
+
+        [JsonPropertyName("responseMimeType")]
+        public string? ResponseMimeType { get; set; }
     }
 }
