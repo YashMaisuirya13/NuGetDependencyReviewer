@@ -17,7 +17,7 @@ namespace NuGetDependencyReviewer.Services.Configuration
         /// The Gemini model to use for analysis.
         /// Valid models: gemini-3.5-flash, gemini-3.5-pro, etc.
         /// </summary>
-        public string Model { get; set; } = "gemini-3.5-flash";
+        public string Model { get; set; } = "gemini-2.5-flash";
 
         /// <summary>
         /// Base URL for Gemini API.
@@ -48,7 +48,7 @@ namespace NuGetDependencyReviewer.Services.Configuration
         /// <summary>
         /// Timeout for API requests in seconds.
         /// </summary>
-        public int TimeoutSeconds { get; set; } = 30;
+        public int TimeoutSeconds { get; set; } = 90;
 
         /// <summary>
         /// Validates the configuration.

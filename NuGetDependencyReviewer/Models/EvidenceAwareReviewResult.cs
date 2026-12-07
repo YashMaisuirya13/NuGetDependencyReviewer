@@ -17,15 +17,22 @@ namespace NuGetDependencyReviewer.Models
 
         public string Reasoning { get; set; } = "";
 
+        public string ValidationReason { get; set; } = "";
+
         public ReviewEvidence Evidence { get; set; } = new ReviewEvidence();
     }
 
     /// <summary>
-    /// Structured, evidence-aware dependency review output.
+    /// Structured, evidence-aware dependency review output separating deterministic
+    /// scanner findings from AI-generated claims.
     /// </summary>
     public class EvidenceAwareReviewResult
     {
-        public List<ClassifiedClaim> Claims { get; set; } = new List<ClassifiedClaim>();
+        public List<ClassifiedClaim> ScannerFindings { get; set; } = new List<ClassifiedClaim>();
+
+        public List<ClassifiedClaim> AiClaims { get; set; } = new List<ClassifiedClaim>();
+
+        public List<ClassifiedClaim> Claims => ScannerFindings.Concat(AiClaims).ToList();
 
         public List<string> UpgradeStrategy { get; set; } = new List<string>();
 

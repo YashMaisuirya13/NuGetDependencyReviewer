@@ -17,6 +17,11 @@ namespace NuGetDependencyReviewer.Models.Enums
         VerifiedByOfficialDocumentation,
 
         /// <summary>
+        /// Confirmed breaking change explicitly documented in retrieved official release notes.
+        /// </summary>
+        BreakingChange,
+
+        /// <summary>
         /// Reasonable AI-generated risk assessment without direct verification.
         /// </summary>
         AIInference,

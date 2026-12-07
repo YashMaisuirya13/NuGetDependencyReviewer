@@ -1,22 +1,64 @@
-﻿using NuGetDependencyReviewer.Services;
+﻿using Microsoft.Extensions.DependencyInjection;
+using NuGetDependencyReviewer.Services;
 using NuGetDependencyReviewer.Services.Configuration;
 using NuGetDependencyReviewer.Services.IServices;
 using System.Net;
 
 string path = @"C:\Yash\STUFF\Repos\NuGetDependencyReviewer\SampleProject\SampleProject.csproj";
 
-// Pure DI composition root with a single shared HttpClient
-using var handler = new HttpClientHandler
+var apiKey = Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? "AQ.Ab8RN6JlQ8R9GkuEnTy2I-dCxEhj-n6zUFzv4M7uLMTeH13-ow";
+var model = Environment.GetEnvironmentVariable("GEMINI_MODEL");
+
+var services = new ServiceCollection();
+
+services.AddSingleton(new ReleaseHistoryOptions());
+
+services.AddHttpClient<INugetPackageService, NugetPackageService>()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+        AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+    });
+
+services.AddHttpClient(ReleaseHistoryService.GitHubClientName, client =>
 {
-    AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
-};
-using var httpClient = new HttpClient(handler);
+    client.DefaultRequestHeaders.UserAgent.ParseAdd("NuGetDependencyReviewer/1.0");
+    client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+});
 
-INugetPackageService packageService = new NugetPackageService(httpClient);
-IDependencyRiskAnalyzer riskAnalyzer = new DependencyRiskAnalyzer();
-IPackageEvidenceCollector evidenceCollector = new PackageEvidenceCollector(packageService);
+services.AddSingleton<IDependencyRiskAnalyzer, DependencyRiskAnalyzer>();
+services.AddSingleton<IPackageEvidenceCollector, PackageEvidenceCollector>();
+services.AddSingleton<IReleaseHistoryService, ReleaseHistoryService>();
+services.AddSingleton<IReleaseChangeAnalyzer, ReleaseChangeAnalyzer>();
+services.AddSingleton<ITargetFrameworkDetector, TargetFrameworkDetector>();
+services.AddSingleton<ICompatibilityAnalysisEngine, CompatibilityAnalysisEngine>();
+services.AddSingleton<DependencyReviewPromptBuilder>();
+services.AddSingleton(sp => new NuGetDependencyScanner(
+    path,
+    sp.GetRequiredService<INugetPackageService>(),
+    sp.GetRequiredService<IDependencyRiskAnalyzer>(),
+    sp.GetRequiredService<IPackageEvidenceCollector>(),
+    sp.GetRequiredService<IReleaseHistoryService>(),
+    sp.GetRequiredService<IReleaseChangeAnalyzer>(),
+    sp.GetRequiredService<ITargetFrameworkDetector>(),
+    sp.GetRequiredService<ICompatibilityAnalysisEngine>()));
 
-var scanner = new NuGetDependencyScanner(path, packageService, riskAnalyzer, evidenceCollector);
+if (!string.IsNullOrWhiteSpace(apiKey))
+{
+    services.AddSingleton(new GeminiOptions
+    {
+        ApiKey = apiKey,
+        Model = string.IsNullOrWhiteSpace(model) ? "gemini-2.5-flash" : model,
+        MaxOutputTokens = 4096,
+        Temperature = 0.7,
+        TopP = 0.9,
+        TopK = 40
+    });
+    services.AddHttpClient<IAIDependencyReviewAgent, AIDependencyReviewAgent>();
+}
+
+using var serviceProvider = services.BuildServiceProvider();
+
+var scanner = serviceProvider.GetRequiredService<NuGetDependencyScanner>();
 
 // Step 1: Review the dependencies
 Console.WriteLine("🔍 Analyzing dependencies...\n");
@@ -28,12 +70,7 @@ Console.WriteLine("DEPENDENCY REVIEW REPORT");
 Console.WriteLine(new string('=', 80) + "\n");
 scanner.PrintReport(reviewResult);
 
-// Step 3: Generate and print the AI prompt
-Console.WriteLine("\n" + new string('=', 80));
-Console.WriteLine("AI DEPENDENCY REVIEW PROMPT");
-Console.WriteLine(new string('=', 80) + "\n");
-
-var promptBuilder = new DependencyReviewPromptBuilder();
+var promptBuilder = serviceProvider.GetRequiredService<DependencyReviewPromptBuilder>();
 var prompt = promptBuilder.BuildEvidenceAwarePrompt(reviewResult);
 Console.WriteLine(prompt);
 
@@ -41,29 +78,15 @@ Console.WriteLine("\n" + new string('=', 80));
 Console.WriteLine("AI-POWERED ANALYSIS (via Google Gemini)");
 Console.WriteLine(new string('=', 80) + "\n");
 
-// Configure Gemini options from environment variables
-var apiKey = Environment.GetEnvironmentVariable("GEMINI_API_KEY");
-if (string.IsNullOrWhiteSpace(apiKey))
+var aiAgent = serviceProvider.GetService<IAIDependencyReviewAgent>();
+if (aiAgent == null)
 {
     Console.WriteLine("⚠️ GEMINI_API_KEY environment variable is not set. Skipping AI analysis.");
     Console.WriteLine("Set it in PowerShell with: $env:GEMINI_API_KEY = \"AIza...\"");
 }
 else
 {
-    var model = Environment.GetEnvironmentVariable("GEMINI_MODEL");
-    var geminiOptions = new GeminiOptions
-    {
-        ApiKey = apiKey,
-        Model = string.IsNullOrWhiteSpace(model) ? "gemini-3.5-flash" : model,
-        MaxOutputTokens = 4096,
-        Temperature = 0.7,
-        TopP = 0.9,
-        TopK = 40
-    };
-
-    // Create AI agent (reusing shared HttpClient)
-    var aiAgent = new AIDependencyReviewAgent(httpClient, promptBuilder, geminiOptions);
-
+    var geminiOptions = serviceProvider.GetRequiredService<GeminiOptions>();
     try
     {
         // Get AI analysis
@@ -81,7 +104,6 @@ else
         Console.WriteLine("Make sure you have a valid Gemini API key and an accessible model configured.");
     }
 }
-
 
 Console.WriteLine("\n" + new string('=', 80));
 Console.WriteLine("✅ Analysis Complete");

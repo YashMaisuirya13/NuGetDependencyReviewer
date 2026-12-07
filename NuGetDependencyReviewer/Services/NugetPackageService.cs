@@ -117,8 +117,13 @@ namespace NuGetDependencyReviewer.Services
                                 ? notesProp.GetString()
                                 : null;
 
-                            var (repoUrl, nuspecProjectUrl, nuspecReleaseNotes) =
+                            var (repoUrl, nuspecProjectUrl, nuspecReleaseNotes, nuspecFrameworks) =
                                 await TryGetNuspecMetadataAsync(packageId, version, cancellationToken);
+
+                            var catalogFrameworks = ExtractRegistrationFrameworks(catalog);
+                            var supportedFrameworks = catalogFrameworks.Count > 0
+                                ? catalogFrameworks
+                                : nuspecFrameworks;
 
                             projectUrl = NormalizeOptional(projectUrl) ?? NormalizeOptional(nuspecProjectUrl);
                             releaseNotes = NormalizeOptional(releaseNotes) ?? NormalizeOptional(nuspecReleaseNotes);
@@ -133,7 +138,8 @@ namespace NuGetDependencyReviewer.Services
                                 projectUrl,
                                 NormalizeOptional(repoUrl),
                                 releaseNotes,
-                                nugetUrl);
+                                nugetUrl,
+                                supportedFrameworks);
                         }
                     }
                 }
@@ -146,13 +152,33 @@ namespace NuGetDependencyReviewer.Services
             return null;
         }
 
-        private async Task<(string? RepositoryUrl, string? ProjectUrl, string? ReleaseNotes)> TryGetNuspecMetadataAsync(
+        private static List<string> ExtractRegistrationFrameworks(JsonElement catalog)
+        {
+            var frameworks = new List<string>();
+            if (!catalog.TryGetProperty("dependencyGroups", out var groups) ||
+                groups.ValueKind != JsonValueKind.Array)
+            {
+                return frameworks;
+            }
+
+            foreach (var group in groups.EnumerateArray())
+            {
+                var tfm = group.TryGetProperty("targetFramework", out var tfmProp)
+                    ? tfmProp.GetString()
+                    : null;
+                frameworks.Add(string.IsNullOrWhiteSpace(tfm) ? "Any" : tfm.Trim());
+            }
+
+            return frameworks.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        private async Task<(string? RepositoryUrl, string? ProjectUrl, string? ReleaseNotes, List<string> SupportedFrameworks)> TryGetNuspecMetadataAsync(
             string packageId,
             string version,
             CancellationToken cancellationToken)
         {
             if (string.IsNullOrEmpty(_packageBaseAddress))
-                return (null, null, null);
+                return (null, null, null, new List<string>());
 
             var idLower = packageId.ToLowerInvariant();
             var versionLower = version.ToLowerInvariant();
@@ -162,16 +188,16 @@ namespace NuGetDependencyReviewer.Services
             {
                 using var response = await _httpClient.GetAsync(nuspecUrl, cancellationToken);
                 if (!response.IsSuccessStatusCode)
-                    return (null, null, null);
+                    return (null, null, null, new List<string>());
 
                 var xml = await response.Content.ReadAsStringAsync(cancellationToken);
                 if (string.IsNullOrWhiteSpace(xml))
-                    return (null, null, null);
+                    return (null, null, null, new List<string>());
 
                 var xdoc = XDocument.Parse(xml);
                 var metadata = xdoc.Descendants().FirstOrDefault(e => e.Name.LocalName == "metadata");
                 if (metadata == null)
-                    return (null, null, null);
+                    return (null, null, null, new List<string>());
 
                 var repoUrl = metadata.Elements()
                     .FirstOrDefault(e => e.Name.LocalName == "repository")
@@ -185,7 +211,18 @@ namespace NuGetDependencyReviewer.Services
                     .FirstOrDefault(e => e.Name.LocalName == "releaseNotes")
                     ?.Value;
 
-                return (repoUrl, projectUrl, releaseNotes);
+                var frameworks = new List<string>();
+                var dependenciesEl = metadata.Elements().FirstOrDefault(e => e.Name.LocalName == "dependencies");
+                if (dependenciesEl != null)
+                {
+                    foreach (var group in dependenciesEl.Elements().Where(e => e.Name.LocalName == "group"))
+                    {
+                        var tfm = group.Attribute("targetFramework")?.Value;
+                        frameworks.Add(string.IsNullOrWhiteSpace(tfm) ? "Any" : tfm.Trim());
+                    }
+                }
+
+                return (repoUrl, projectUrl, releaseNotes, frameworks.Distinct(StringComparer.OrdinalIgnoreCase).ToList());
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -194,7 +231,7 @@ namespace NuGetDependencyReviewer.Services
             catch
             {
                 // Missing or malformed .nuspec metadata should not fail the dependency scan.
-                return (null, null, null);
+                return (null, null, null, new List<string>());
             }
         }
 

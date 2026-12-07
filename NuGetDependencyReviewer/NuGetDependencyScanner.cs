@@ -14,17 +14,29 @@ public class NuGetDependencyScanner
     private readonly INugetPackageService nugetPackageService;
     private readonly IDependencyRiskAnalyzer riskAnalyzer;
     private readonly IPackageEvidenceCollector evidenceCollector;
+    private readonly IReleaseHistoryService releaseHistoryService;
+    private readonly IReleaseChangeAnalyzer releaseChangeAnalyzer;
+    private readonly ITargetFrameworkDetector targetFrameworkDetector;
+    private readonly ICompatibilityAnalysisEngine compatibilityAnalysisEngine;
 
     public NuGetDependencyScanner(
         string path,
         INugetPackageService nugetPackageService,
         IDependencyRiskAnalyzer riskAnalyzer,
-        IPackageEvidenceCollector evidenceCollector)
+        IPackageEvidenceCollector evidenceCollector,
+        IReleaseHistoryService releaseHistoryService,
+        IReleaseChangeAnalyzer releaseChangeAnalyzer,
+        ITargetFrameworkDetector targetFrameworkDetector,
+        ICompatibilityAnalysisEngine compatibilityAnalysisEngine)
     {
         csprojPath = path ?? throw new ArgumentNullException(nameof(path));
         this.nugetPackageService = nugetPackageService ?? throw new ArgumentNullException(nameof(nugetPackageService));
         this.riskAnalyzer = riskAnalyzer ?? throw new ArgumentNullException(nameof(riskAnalyzer));
         this.evidenceCollector = evidenceCollector ?? throw new ArgumentNullException(nameof(evidenceCollector));
+        this.releaseHistoryService = releaseHistoryService ?? throw new ArgumentNullException(nameof(releaseHistoryService));
+        this.releaseChangeAnalyzer = releaseChangeAnalyzer ?? throw new ArgumentNullException(nameof(releaseChangeAnalyzer));
+        this.targetFrameworkDetector = targetFrameworkDetector ?? throw new ArgumentNullException(nameof(targetFrameworkDetector));
+        this.compatibilityAnalysisEngine = compatibilityAnalysisEngine ?? throw new ArgumentNullException(nameof(compatibilityAnalysisEngine));
         doc = XDocument.Load(csprojPath);
     }
 
@@ -55,7 +67,8 @@ public class NuGetDependencyScanner
                 ProjectUrl = evidence.ProjectUrl,
                 RepositoryUrl = evidence.RepositoryUrl,
                 ReleaseNotes = evidence.ReleaseNotes,
-                NuGetPackageUrl = evidence.NuGetPackageUrl
+                NuGetPackageUrl = evidence.NuGetPackageUrl,
+                SupportedFrameworks = evidence.SupportedFrameworks
             };
 
             // Step 4: Check vulnerabilities for this package
@@ -70,7 +83,34 @@ public class NuGetDependencyScanner
 
             result.Dependencies.Add(dependency);
             result.PackageEvidences.Add(evidence);
+
+            // Step 5: Retrieve official release history for outdated packages and analyze version-to-version changes
+            PackageReleaseHistory? releaseHistory = null;
+            if (dependency.IsOutdated)
+            {
+                releaseHistory = await releaseHistoryService.GetReleaseHistoryAsync(
+                    pkg.PackageName,
+                    evidence.RepositoryUrl,
+                    pkg.InstalledVersion,
+                    latestVersion,
+                    cancellationToken);
+                result.ReleaseHistories.Add(releaseHistory);
+            }
+
+            var changeAnalysis = releaseChangeAnalyzer.Analyze(
+                pkg.PackageName,
+                pkg.InstalledVersion,
+                latestVersion,
+                releaseHistory);
+            result.ChangeAnalyses.Add(changeAnalysis);
         }
+
+        // Step 6: Run deterministic compatibility analysis against project target frameworks
+        var targetFrameworks = targetFrameworkDetector.DetectTargetFrameworks(doc);
+        result.CompatibilityAnalysis = compatibilityAnalysisEngine.Analyze(
+            targetFrameworks,
+            result.Dependencies,
+            result.ChangeAnalyses);
 
         return result;
     }
@@ -142,6 +182,81 @@ public class NuGetDependencyScanner
                 Console.WriteLine($"  Project URL:    {ev.ProjectUrl ?? "N/A"}");
                 Console.WriteLine($"  Repository URL: {ev.RepositoryUrl ?? "N/A"}");
                 Console.WriteLine($"  Release Notes:  {(string.IsNullOrWhiteSpace(ev.ReleaseNotes) ? "Not provided" : "Available")}");
+            }
+        }
+
+        if (result.ReleaseHistories.Any())
+        {
+            Console.WriteLine();
+            Console.WriteLine("OFFICIAL RELEASE HISTORY (OUTDATED PACKAGES)");
+            Console.WriteLine(new string('-', 60));
+
+            foreach (var history in result.ReleaseHistories)
+            {
+                Console.WriteLine($"{history.PackageId} (Repo: {history.RepositoryUrl ?? "N/A"})");
+                if (!history.IsAvailable)
+                {
+                    Console.WriteLine($"  Status: Unavailable ({history.UnavailableReason})");
+                    continue;
+                }
+
+                Console.WriteLine($"  Source Type: {history.SourceType} ({history.Releases.Count} entries)");
+                foreach (var rel in history.Releases)
+                {
+                    var date = rel.PublishedAt?.ToString("yyyy-MM-dd") ?? "N/A";
+                    Console.WriteLine($"  - {rel.Title} [{rel.Tag}] ({date})");
+                    Console.WriteLine($"    Source: {rel.SourceUrl}");
+                }
+            }
+        }
+
+        if (result.ChangeAnalyses.Any())
+        {
+            Console.WriteLine();
+            Console.WriteLine("VERSION-TO-VERSION RELEASE ANALYSIS");
+            Console.WriteLine(new string('-', 60));
+
+            foreach (var analysis in result.ChangeAnalyses)
+            {
+                Console.WriteLine($"Package:            {analysis.PackageId}");
+                Console.WriteLine($"Installed Version:  {analysis.InstalledVersion}");
+                Console.WriteLine($"Target Version:     {analysis.TargetVersion}");
+                Console.WriteLine($"Releases Analyzed:  {analysis.ReleasesAnalyzed}");
+                Console.WriteLine($"Coverage Status:    {analysis.Coverage.CoverageStatus} (Complete: {analysis.Coverage.IsCoverageComplete})");
+                Console.WriteLine($"Evidence Status:    {analysis.EvidenceStatus}" +
+                    (string.IsNullOrWhiteSpace(analysis.UnavailableReason) ? "" : $" ({analysis.UnavailableReason})"));
+
+                if (analysis.Changes.Any())
+                {
+                    Console.WriteLine("Documented Changes:");
+                    foreach (var change in analysis.Changes)
+                    {
+                        Console.WriteLine($"  - [{change.Category}] ({change.ReleaseTag}) {change.Description}");
+                        Console.WriteLine($"    Source: {change.SourceUrl}");
+                    }
+                }
+                else
+                {
+                    Console.WriteLine("Documented Changes: None available");
+                }
+                Console.WriteLine();
+            }
+        }
+
+        if (result.CompatibilityAnalysis.Findings.Any())
+        {
+            Console.WriteLine();
+            Console.WriteLine("COMPATIBILITY ANALYSIS");
+            Console.WriteLine(new string('-', 60));
+            Console.WriteLine($"Target Frameworks: {(result.CompatibilityAnalysis.TargetFrameworks.Any() ? string.Join(", ", result.CompatibilityAnalysis.TargetFrameworks) : "None detected")}");
+
+            foreach (var finding in result.CompatibilityAnalysis.Findings)
+            {
+                Console.WriteLine($"- [{finding.CompatibilityStatus}] [{finding.FindingType}] {finding.PackageId} ({finding.InstalledVersion} -> {finding.TargetVersion}) [{finding.TargetFramework}]");
+                Console.WriteLine($"  Description: {finding.Description}");
+                Console.WriteLine($"  Confidence:  {finding.Confidence} | Validation: {finding.ValidationReason}");
+                if (!string.IsNullOrWhiteSpace(finding.EvidenceSource))
+                    Console.WriteLine($"  Source:      {finding.EvidenceSource}");
             }
         }
         Console.WriteLine();

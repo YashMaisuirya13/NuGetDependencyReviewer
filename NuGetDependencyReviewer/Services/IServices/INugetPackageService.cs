@@ -12,7 +12,8 @@ namespace NuGetDependencyReviewer.Services.IServices
         string? ProjectUrl,
         string? RepositoryUrl,
         string? ReleaseNotes,
-        string? NuGetPackageUrl);
+        string? NuGetPackageUrl,
+        IReadOnlyList<string>? SupportedFrameworks = null);
 
     public interface INugetPackageService
     {

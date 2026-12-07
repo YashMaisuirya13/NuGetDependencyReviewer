@@ -11,6 +11,7 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -52,7 +53,7 @@ namespace NuGetDependencyReviewer.Services
         public async Task<string> AnalyzeReviewResultAsync(
             DependencyReviewResult reviewResult,
             CancellationToken cancellationToken = default)
-        {
+         {
             var structured = await AnalyzeReviewWithEvidenceAsync(reviewResult, cancellationToken);
             return FormatEvidenceAwareReport(structured);
         }
@@ -71,7 +72,7 @@ namespace NuGetDependencyReviewer.Services
             var rawJson = await GenerateReviewAsync(prompt, responseMimeType: "application/json", cancellationToken);
 
             var aiResponse = ParseAiEvidenceResponse(rawJson);
-            var officialDocUrls = BuildOfficialDocAllowlist(reviewResult);
+            var retrievedDocs = BuildRetrievedDocSources(reviewResult);
 
             var result = new EvidenceAwareReviewResult
             {
@@ -79,10 +80,10 @@ namespace NuGetDependencyReviewer.Services
                 TestingActivities = aiResponse.TestingActivities ?? new List<string>()
             };
 
-            // 1. Add deterministic facts verified by the scanner
-            result.Claims.AddRange(BuildScannerFacts(reviewResult));
+            // 1. Add deterministic facts verified by the scanner in their own collection
+            result.ScannerFindings.AddRange(BuildScannerFacts(reviewResult));
 
-            // 2. Assign classification and verification deterministically in the application
+            // 2. Assign classification and verification deterministically for AI claims only
             if (aiResponse.Claims != null)
             {
                 foreach (var aiClaim in aiResponse.Claims)
@@ -90,7 +91,10 @@ namespace NuGetDependencyReviewer.Services
                     if (string.IsNullOrWhiteSpace(aiClaim.Claim))
                         continue;
 
-                    result.Claims.Add(VerifyAiClaim(aiClaim, officialDocUrls));
+                    if (IsScannerDuplicateClaim(aiClaim, reviewResult))
+                        continue;
+
+                    result.AiClaims.Add(VerifyAiClaim(aiClaim, retrievedDocs, reviewResult.CompatibilityAnalysis));
                 }
             }
 
@@ -158,58 +162,193 @@ namespace NuGetDependencyReviewer.Services
             return facts;
         }
 
+        private static readonly HashSet<string> StopWords = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "the", "and", "for", "with", "that", "this", "from", "have", "been", "were",
+            "which", "there", "their", "should", "could", "would", "into", "about",
+            "version", "release", "releases", "package", "packages", "update", "upgrade",
+            "notes", "changes", "change", "includes", "according", "official", "documentation"
+        };
+
+        private static readonly Regex TokenRegex = new(
+            @"[A-Za-z0-9][A-Za-z0-9.\-_]{2,}",
+            RegexOptions.Compiled);
+
+        private static readonly Regex SecurityIdRegex = new(
+            @"\b(?:CVE-\d{4}-\d+|GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})\b",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        private static readonly Regex ClaimVersionRegex = new(
+            @"\b(\d+\.\d+\.\d+(?:\.\d+)?)\b",
+            RegexOptions.Compiled);
+
+        private static bool IsScannerDuplicateClaim(AiClaimDto dto, DependencyReviewResult reviewResult)
+        {
+            var claim = dto.Claim ?? string.Empty;
+            var lower = claim.ToLowerInvariant();
+
+            // Detect claims that merely restate scanner update type / risk level without documentation interpretation
+            var mentionsScannerTerms =
+                (lower.Contains("update") || lower.Contains("upgrade") || lower.Contains("outdated")) &&
+                (lower.Contains("major") || lower.Contains("minor") || lower.Contains("patch") || lower.Contains("up to date")) &&
+                (lower.Contains("low risk") || lower.Contains("medium risk") || lower.Contains("high risk") || lower.Contains("critical risk") ||
+                 lower.Contains("risk is ") || lower.Contains("assigned risk"));
+
+            if (!mentionsScannerTerms)
+                return false;
+
+            return reviewResult.Dependencies.Any(d =>
+                string.Equals(d.PackageName, dto.PackageName?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                claim.Contains(d.InstalledVersion, StringComparison.OrdinalIgnoreCase));
+        }
+
         /// <summary>
-        /// Collects only official documentation / advisory URLs backed by retrieved release notes or advisories.
+        /// Collects official documentation sources and their retrieved content text keyed by SourceUrl.
         /// NuGetPackageUrl (nuget.org package page) is intentionally excluded because it is a registry link,
         /// not official release documentation.
         /// </summary>
-        private static Dictionary<string, string> BuildOfficialDocAllowlist(DependencyReviewResult reviewResult)
+        private static Dictionary<string, RetrievedDocSource> BuildRetrievedDocSources(DependencyReviewResult reviewResult)
         {
-            var officialDocs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var officialDocs = new Dictionary<string, RetrievedDocSource>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var dep in reviewResult.Dependencies)
             {
                 if (!string.IsNullOrWhiteSpace(dep.ReleaseNotes) && !string.IsNullOrWhiteSpace(dep.ProjectUrl))
-                    officialDocs.TryAdd(dep.ProjectUrl, "ReleaseNotes");
+                {
+                    officialDocs.TryAdd(
+                        dep.ProjectUrl,
+                        new RetrievedDocSource(
+                            dep.PackageName,
+                            dep.LatestVersion ?? string.Empty,
+                            "ReleaseNotes",
+                            $"{dep.PackageName} {dep.ReleaseNotes}"));
+                }
             }
 
             foreach (var vuln in reviewResult.Vulnerabilities)
             {
                 if (!string.IsNullOrWhiteSpace(vuln.AdvisoryUrl))
-                    officialDocs.TryAdd(vuln.AdvisoryUrl, "NuGetAdvisory");
+                {
+                    officialDocs.TryAdd(
+                        vuln.AdvisoryUrl,
+                        new RetrievedDocSource(
+                            vuln.PackageName,
+                            string.Empty,
+                            "NuGetAdvisory",
+                            $"{vuln.PackageName} {vuln.Severity} vulnerability affecting {vuln.AffectedVersionRange}"));
+                }
+            }
+
+            foreach (var history in reviewResult.ReleaseHistories)
+            {
+                if (!history.IsAvailable)
+                    continue;
+
+                foreach (var release in history.Releases)
+                {
+                    if (!release.IsTagOnly &&
+                        !string.IsNullOrWhiteSpace(release.Description) &&
+                        !string.IsNullOrWhiteSpace(release.SourceUrl))
+                    {
+                        officialDocs.TryAdd(
+                            release.SourceUrl,
+                            new RetrievedDocSource(
+                                history.PackageId,
+                                release.Tag,
+                                "GitHubRelease",
+                                $"{history.PackageId} {release.Title} {release.Tag}\n{release.Description}"));
+                    }
+                }
             }
 
             return officialDocs;
         }
 
-        private static ClassifiedClaim VerifyAiClaim(AiClaimDto dto, Dictionary<string, string> officialDocUrls)
+        private static ClassifiedClaim VerifyAiClaim(
+            AiClaimDto dto,
+            Dictionary<string, RetrievedDocSource> retrievedDocs,
+            CompatibilityAnalysisResult compatibilityAnalysis)
         {
             var candidateUrl = dto.SourceUrl?.Trim() ?? "";
-            string? officialSourceType = null;
-            var hasOfficialDoc = !string.IsNullOrWhiteSpace(candidateUrl)
-                && officialDocUrls.TryGetValue(candidateUrl, out officialSourceType);
+            var reasoning = dto.Reasoning ?? "";
+            var packageName = dto.PackageName?.Trim() ?? "";
+            var claimText = dto.Claim ?? "";
 
             ClaimClassification classification;
             bool verified;
             string sourceUrl;
             string sourceType;
+            string validationReason;
+
+            if (TryDetectCompatibilityOverride(packageName, claimText, compatibilityAnalysis, out var deterministicStatus))
+            {
+                return new ClassifiedClaim
+                {
+                    PackageName = packageName,
+                    Claim = claimText,
+                    Classification = ClaimClassification.UnknownRequiresInvestigation,
+                    Reasoning = reasoning,
+                    ValidationReason = $"Rejected: AI cannot override deterministic compatibility finding ({deterministicStatus}) for '{packageName}'.",
+                    Evidence = new ReviewEvidence
+                    {
+                        Claim = claimText,
+                        SourceUrl = "",
+                        SourceType = "CompatibilityOverrideRejected",
+                        Verified = false
+                    }
+                };
+            }
 
             if (string.Equals(dto.ClaimType, "DocumentationClaim", StringComparison.OrdinalIgnoreCase))
             {
-                if (hasOfficialDoc)
+                if (string.IsNullOrWhiteSpace(candidateUrl) ||
+                    !retrievedDocs.TryGetValue(candidateUrl, out var docSource))
                 {
-                    classification = ClaimClassification.VerifiedByOfficialDocumentation;
-                    verified = true;
-                    sourceUrl = candidateUrl;
-                    sourceType = officialSourceType!;
-                }
-                else
-                {
-                    // No retrieved official release notes or advisory URL backs this claim.
                     classification = ClaimClassification.UnknownRequiresInvestigation;
                     verified = false;
                     sourceUrl = "";
-                    sourceType = "InsufficientEvidence";
+                    sourceType = "UnsupportedDocumentationClaim";
+                    validationReason = "Rejected: Source URL does not match any retrieved official release or advisory.";
+                }
+                else if (!string.IsNullOrWhiteSpace(packageName) &&
+                         !string.Equals(docSource.PackageId, packageName, StringComparison.OrdinalIgnoreCase))
+                {
+                    classification = ClaimClassification.UnknownRequiresInvestigation;
+                    verified = false;
+                    sourceUrl = "";
+                    sourceType = "WrongPackageSource";
+                    validationReason = $"Rejected: Source URL belongs to package '{docSource.PackageId}', not '{packageName}'.";
+                }
+                else if (HasReleaseVersionMismatch(claimText, docSource.ReleaseTag))
+                {
+                    classification = ClaimClassification.UnknownRequiresInvestigation;
+                    verified = false;
+                    sourceUrl = "";
+                    sourceType = "WrongReleaseSource";
+                    validationReason = $"Rejected: Claim references a different version than retrieved release '{docSource.ReleaseTag}'.";
+                }
+                else if (!IsClaimSupportedByDescription(claimText, docSource.ContentText))
+                {
+                    classification = ClaimClassification.UnknownRequiresInvestigation;
+                    verified = false;
+                    sourceUrl = "";
+                    sourceType = "UnsupportedDocumentationClaim";
+                    validationReason = "Rejected: Retrieved release description does not contain supporting evidence for this claim.";
+                }
+                else
+                {
+                    var isExplicitBreaking = IsExplicitBreakingClaim(claimText) &&
+                                             HasExplicitBreakingEvidence(docSource.ContentText);
+
+                    classification = isExplicitBreaking
+                        ? ClaimClassification.BreakingChange
+                        : ClaimClassification.VerifiedByOfficialDocumentation;
+                    verified = true;
+                    sourceUrl = candidateUrl;
+                    sourceType = docSource.SourceType;
+                    validationReason = isExplicitBreaking
+                        ? $"Verified breaking change against {docSource.SourceType} ({docSource.ReleaseTag}) for {docSource.PackageId}."
+                        : $"Verified against {docSource.SourceType} ({docSource.ReleaseTag}) for {docSource.PackageId}.";
                 }
             }
             else if (string.Equals(dto.ClaimType, "AIInference", StringComparison.OrdinalIgnoreCase))
@@ -218,6 +357,7 @@ namespace NuGetDependencyReviewer.Services
                 verified = false;
                 sourceUrl = "";
                 sourceType = "AIInference";
+                validationReason = "AI-inferred compatibility or upgrade risk; not verified against official release notes.";
             }
             else
             {
@@ -225,23 +365,139 @@ namespace NuGetDependencyReviewer.Services
                 verified = false;
                 sourceUrl = "";
                 sourceType = "InsufficientEvidence";
+                validationReason = "Insufficient official documentation evidence; requires release-note inspection or testing.";
             }
 
             return new ClassifiedClaim
             {
-                PackageName = dto.PackageName ?? "",
-                Claim = dto.Claim ?? "",
+                PackageName = packageName,
+                Claim = claimText,
                 Classification = classification,
-                Reasoning = dto.Reasoning ?? "",
+                Reasoning = reasoning,
+                ValidationReason = validationReason,
                 Evidence = new ReviewEvidence
                 {
-                    Claim = dto.Claim ?? "",
+                    Claim = claimText,
                     SourceUrl = sourceUrl,
                     SourceType = sourceType,
                     Verified = verified
                 }
             };
         }
+
+        private static bool TryDetectCompatibilityOverride(
+            string packageName,
+            string claimText,
+            CompatibilityAnalysisResult? compatibilityAnalysis,
+            out CompatibilityStatus blockingStatus)
+        {
+            blockingStatus = CompatibilityStatus.Compatible;
+            if (compatibilityAnalysis == null ||
+                string.IsNullOrWhiteSpace(packageName) ||
+                string.IsNullOrWhiteSpace(claimText))
+            {
+                return false;
+            }
+
+            var lower = claimText.ToLowerInvariant();
+            var assertsCompatibility =
+                (lower.Contains("is compatible") ||
+                 lower.Contains("fully compatible") ||
+                 lower.Contains("no compatibility issues") ||
+                 lower.Contains("safe to upgrade")) &&
+                !lower.Contains("incompatible") &&
+                !lower.Contains("not compatible");
+
+            if (!assertsCompatibility)
+                return false;
+
+            var blockingFinding = compatibilityAnalysis.Findings.FirstOrDefault(f =>
+                string.Equals(f.PackageId, packageName, StringComparison.OrdinalIgnoreCase) &&
+                f.CompatibilityStatus != CompatibilityStatus.Compatible);
+
+            if (blockingFinding == null)
+                return false;
+
+            blockingStatus = blockingFinding.CompatibilityStatus;
+            return true;
+        }
+
+        private static bool HasReleaseVersionMismatch(string claimText, string releaseTag)
+        {
+            if (string.IsNullOrWhiteSpace(releaseTag))
+                return false;
+
+            var tagVersionMatch = ClaimVersionRegex.Match(releaseTag);
+            if (!tagVersionMatch.Success)
+                return false;
+
+            var tagVersion = tagVersionMatch.Groups[1].Value;
+            var mentionedVersions = ClaimVersionRegex.Matches(claimText)
+                .Select(m => m.Groups[1].Value)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (mentionedVersions.Count == 0)
+                return false;
+
+            return !mentionedVersions.Contains(tagVersion, StringComparer.OrdinalIgnoreCase);
+        }
+
+        private static bool IsExplicitBreakingClaim(string claimText)
+        {
+            var lower = claimText.ToLowerInvariant();
+            return lower.Contains("breaking change") ||
+                   lower.Contains("breaking:") ||
+                   lower.Contains("[breaking]") ||
+                   lower.Contains("breaking api") ||
+                   lower.Contains("incompatible");
+        }
+
+        private static bool HasExplicitBreakingEvidence(string description)
+        {
+            var lower = description.ToLowerInvariant();
+            return lower.Contains("breaking") ||
+                   lower.Contains("incompatible") ||
+                   lower.Contains("dropped support for") ||
+                   lower.Contains("removed public api");
+        }
+
+        private static bool IsClaimSupportedByDescription(string claim, string description)
+        {
+            if (string.IsNullOrWhiteSpace(claim) || string.IsNullOrWhiteSpace(description))
+                return false;
+
+            // Any CVE/GHSA referenced in the claim must appear verbatim in the retrieved description.
+            foreach (Match secMatch in SecurityIdRegex.Matches(claim))
+            {
+                if (!description.Contains(secMatch.Value, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+
+            var claimTokens = TokenRegex.Matches(claim)
+                .Select(m => m.Value)
+                .Where(t => t.Length >= 3 && !StopWords.Contains(t))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (claimTokens.Count == 0)
+                return false;
+
+            var matchedCount = claimTokens.Count(token =>
+                description.Contains(token, StringComparison.OrdinalIgnoreCase));
+
+            var requiredMatches = claimTokens.Count == 1
+                ? 1
+                : Math.Max(2, (int)Math.Ceiling(claimTokens.Count * 0.4));
+
+            return matchedCount >= requiredMatches;
+        }
+
+        private sealed record RetrievedDocSource(
+            string PackageId,
+            string ReleaseTag,
+            string SourceType,
+            string ContentText);
 
         private AiEvidenceResponseDto ParseAiEvidenceResponse(string rawJson)
         {
@@ -261,20 +517,17 @@ namespace NuGetDependencyReviewer.Services
         private static string FormatEvidenceAwareReport(EvidenceAwareReviewResult result)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("CLAIMS & EVIDENCE:");
+            sb.AppendLine("SCANNER FINDINGS (CONFIRMED BY SCANNER):");
             sb.AppendLine(new string('-', 80));
+            AppendClaimSection(sb, result.ScannerFindings);
 
-            foreach (var item in result.Claims)
-            {
-                var badge = item.Evidence.Verified ? "[VERIFIED]" : "[UNVERIFIED]";
-                sb.AppendLine($"{badge} [{item.Classification}] ({item.PackageName}) {item.Claim}");
-                if (!string.IsNullOrWhiteSpace(item.Reasoning))
-                    sb.AppendLine($"   Reason: {item.Reasoning}");
-                if (!string.IsNullOrWhiteSpace(item.Evidence.SourceUrl))
-                    sb.AppendLine($"   Source ({item.Evidence.SourceType}): {item.Evidence.SourceUrl}");
-                else
-                    sb.AppendLine($"   SourceType: {item.Evidence.SourceType}");
-            }
+            sb.AppendLine();
+            sb.AppendLine("AI-GENERATED CLAIMS & EVIDENCE:");
+            sb.AppendLine(new string('-', 80));
+            if (result.AiClaims.Count == 0)
+                sb.AppendLine("No additional AI claims returned.");
+            else
+                AppendClaimSection(sb, result.AiClaims);
 
             if (result.UpgradeStrategy.Count > 0)
             {
@@ -295,6 +548,23 @@ namespace NuGetDependencyReviewer.Services
             }
 
             return sb.ToString();
+        }
+
+        private static void AppendClaimSection(StringBuilder sb, List<ClassifiedClaim> claims)
+        {
+            foreach (var item in claims)
+            {
+                var badge = item.Evidence.Verified ? "[VERIFIED]" : "[UNVERIFIED]";
+                sb.AppendLine($"{badge} [{item.Classification}] ({item.PackageName}) {item.Claim}");
+                if (!string.IsNullOrWhiteSpace(item.Reasoning))
+                    sb.AppendLine($"   Reason: {item.Reasoning}");
+                if (!string.IsNullOrWhiteSpace(item.ValidationReason))
+                    sb.AppendLine($"   Validation: {item.ValidationReason}");
+                if (!string.IsNullOrWhiteSpace(item.Evidence.SourceUrl))
+                    sb.AppendLine($"   Source ({item.Evidence.SourceType}): {item.Evidence.SourceUrl}");
+                else
+                    sb.AppendLine($"   SourceType: {item.Evidence.SourceType}");
+            }
         }
 
         /// <summary>

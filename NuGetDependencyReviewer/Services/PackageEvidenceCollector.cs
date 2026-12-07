@@ -36,7 +36,10 @@ namespace NuGetDependencyReviewer.Services
                 ProjectUrl = metadata?.ProjectUrl,
                 RepositoryUrl = metadata?.RepositoryUrl,
                 ReleaseNotes = metadata?.ReleaseNotes,
-                NuGetPackageUrl = metadata?.NuGetPackageUrl
+                NuGetPackageUrl = metadata?.NuGetPackageUrl,
+                SupportedFrameworks = metadata?.SupportedFrameworks != null
+                    ? new System.Collections.Generic.List<string>(metadata.SupportedFrameworks)
+                    : new System.Collections.Generic.List<string>()
             };
         }
     }

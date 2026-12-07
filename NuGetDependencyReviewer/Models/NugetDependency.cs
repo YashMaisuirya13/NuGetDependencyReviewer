@@ -17,5 +17,6 @@ namespace NuGetDependencyReviewer.Models
         public string? RepositoryUrl { get; set; }
         public string? ReleaseNotes { get; set; }
         public string? NuGetPackageUrl { get; set; }
+        public List<string> SupportedFrameworks { get; set; } = new List<string>();
     }
 }
