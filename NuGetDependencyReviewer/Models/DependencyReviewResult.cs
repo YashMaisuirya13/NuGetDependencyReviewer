@@ -11,6 +11,8 @@ namespace NuGetDependencyReviewer.Models
         public List<PackageReleaseHistory> ReleaseHistories { get; set; } = new List<PackageReleaseHistory>();
         public List<PackageChangeAnalysis> ChangeAnalyses { get; set; } = new List<PackageChangeAnalysis>();
         public CompatibilityAnalysisResult CompatibilityAnalysis { get; set; } = new CompatibilityAnalysisResult();
+        public List<AggregatedDependencyRisk> AggregatedRisks { get; set; } = new List<AggregatedDependencyRisk>();
+        public UpgradePlan? UpgradePlan { get; set; }
         public int TotalPackages => Dependencies.Count;
         public int TotalVulnerabilities => Vulnerabilities.Count;
         public int OutdatedPackages => Dependencies.FindAll(d => d.IsOutdated).Count;

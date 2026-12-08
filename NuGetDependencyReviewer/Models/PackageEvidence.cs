@@ -1,3 +1,6 @@
+using NuGetDependencyReviewer.Services.IServices;
+using System.Collections.Generic;
+
 namespace NuGetDependencyReviewer.Models
 {
     /// <summary>
@@ -20,5 +23,7 @@ namespace NuGetDependencyReviewer.Models
         public string? NuGetPackageUrl { get; set; }
 
         public List<string> SupportedFrameworks { get; set; } = new List<string>();
+
+        public List<PackageDependencySpec> PackageDependencies { get; set; } = new List<PackageDependencySpec>();
     }
 }

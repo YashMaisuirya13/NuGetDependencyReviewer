@@ -68,7 +68,8 @@ public class NuGetDependencyScanner
                 RepositoryUrl = evidence.RepositoryUrl,
                 ReleaseNotes = evidence.ReleaseNotes,
                 NuGetPackageUrl = evidence.NuGetPackageUrl,
-                SupportedFrameworks = evidence.SupportedFrameworks
+                SupportedFrameworks = evidence.SupportedFrameworks,
+                PackageDependencies = evidence.PackageDependencies
             };
 
             // Step 4: Check vulnerabilities for this package
@@ -260,6 +261,131 @@ public class NuGetDependencyScanner
             }
         }
         Console.WriteLine();
+    }
+
+    public void PrintAggregatedRiskReport(IReadOnlyList<AggregatedDependencyRisk> aggregatedRisks)
+    {
+        if (aggregatedRisks == null || aggregatedRisks.Count == 0)
+            return;
+
+        Console.WriteLine();
+        Console.WriteLine("CONSOLIDATED DEPENDENCY RISK ASSESSMENT");
+        Console.WriteLine(new string('=', 80));
+
+        foreach (var item in aggregatedRisks)
+        {
+            Console.WriteLine($"Package:              {item.PackageId}");
+            Console.WriteLine($"Versions:             {item.InstalledVersion} -> {item.TargetVersion}");
+            Console.WriteLine($"Overall Risk:         {item.OverallRisk}");
+            Console.WriteLine($"Recommendation:       {item.Recommendation}");
+            Console.WriteLine($"Assessment Complete:  {item.IsAssessmentComplete}");
+            Console.WriteLine($"AI Review Available:  {item.IsAIReviewAvailable}");
+            Console.WriteLine($"Summary:              {item.Summary}");
+
+            if (item.RiskFactors.Any())
+            {
+                Console.WriteLine("Contributing Risk Factors:");
+                foreach (var factor in item.RiskFactors)
+                {
+                    var kind = factor.IsDeterministic ? "Deterministic" : "AI";
+                    Console.WriteLine($"  - [{factor.Severity}] [{kind}] [{factor.FactorType}] ({factor.ValidationStatus}) {factor.Description}");
+                    if (!string.IsNullOrWhiteSpace(factor.ValidationReason))
+                        Console.WriteLine($"    Validation: {factor.ValidationReason}");
+                    if (!string.IsNullOrWhiteSpace(factor.SourceReference))
+                        Console.WriteLine($"    Source ({factor.EvidenceSource}): {factor.SourceReference}");
+                    else
+                        Console.WriteLine($"    EvidenceSource: {factor.EvidenceSource}");
+                }
+            }
+
+            if (item.MissingAnalysisAreas.Any())
+            {
+                Console.WriteLine("Missing / Uncertain Analysis Warnings:");
+                foreach (var missing in item.MissingAnalysisAreas)
+                {
+                    Console.WriteLine($"  ! {missing}");
+                }
+            }
+
+            Console.WriteLine(new string('-', 80));
+        }
+    }
+
+    public void PrintUpgradePlanReport(UpgradePlan? plan)
+    {
+        if (plan == null)
+            return;
+
+        Console.WriteLine();
+        Console.WriteLine("AUTOMATED NUGET UPGRADE PLAN");
+        Console.WriteLine(new string('=', 80));
+        Console.WriteLine($"PROJECT: {Path.GetFileNameWithoutExtension(plan.ProjectPath)}");
+        Console.WriteLine();
+
+        if (!plan.Steps.Any() && !plan.BlockedPackages.Any())
+        {
+            Console.WriteLine("No upgrade steps required.");
+        }
+
+        foreach (var step in plan.Steps)
+        {
+            Console.WriteLine($"STEP {step.StepNumber}:");
+            Console.WriteLine($"Package:        {step.PackageId}");
+            Console.WriteLine($"From:           {step.InstalledVersion}");
+            Console.WriteLine($"To:             {step.TargetVersion}");
+            Console.WriteLine($"Priority:       {step.Priority}");
+            Console.WriteLine($"Recommendation: {step.Recommendation}");
+            if (!string.IsNullOrWhiteSpace(step.GroupKey))
+                Console.WriteLine($"Group:          {step.GroupKey}");
+            if (step.Prerequisites.Any())
+                Console.WriteLine($"Prerequisites:  {string.Join(", ", step.Prerequisites)}");
+            if (!string.IsNullOrWhiteSpace(step.PositionReason))
+                Console.WriteLine($"Order Reason:   {step.PositionReason}");
+
+            if (step.MigrationActions.Any() || step.TestingRecommendations.Any())
+            {
+                Console.WriteLine();
+                Console.WriteLine("Actions:");
+                foreach (var action in step.MigrationActions)
+                {
+                    var sourceSuffix = string.IsNullOrWhiteSpace(action.SourceUrl)
+                        ? string.Empty
+                        : $" [{action.SourceUrl}]";
+                    Console.WriteLine($"- {action.Title}: {action.Description}{sourceSuffix}");
+                }
+
+                foreach (var test in step.TestingRecommendations)
+                {
+                    Console.WriteLine($"- [{test.TestCategory}] {test.Description}");
+                }
+            }
+
+            Console.WriteLine(new string('-', 80));
+        }
+
+        if (plan.BlockedPackages.Any())
+        {
+            Console.WriteLine("BLOCKED PACKAGES (EXCLUDED FROM EXECUTION):");
+            foreach (var blocked in plan.BlockedPackages)
+            {
+                Console.WriteLine($"- {blocked.PackageId} ({blocked.InstalledVersion} -> {blocked.TargetVersion}): {blocked.BlockReason}");
+            }
+            Console.WriteLine(new string('-', 80));
+        }
+
+        Console.WriteLine("PLAN VALIDATION:");
+        Console.WriteLine($"Status:            {plan.ValidationResult.Status}");
+        Console.WriteLine($"Summary:           {plan.ValidationResult.Summary}");
+        Console.WriteLine($"Execution Allowed: {(plan.IsExecutable ? "Yes (plan only; manual approval required)" : "No")}");
+
+        foreach (var err in plan.ValidationResult.Errors)
+            Console.WriteLine($"  [Error] {err}");
+        foreach (var blk in plan.ValidationResult.BlockingIssues)
+            Console.WriteLine($"  [Blocked] {blk}");
+        foreach (var inv in plan.ValidationResult.InvestigationReasons)
+            Console.WriteLine($"  [Investigate] {inv}");
+        foreach (var warn in plan.ValidationResult.Warnings)
+            Console.WriteLine($"  [Warning] {warn}");
     }
 
     private List<(string PackageName, string InstalledVersion)> ReadPackages()
