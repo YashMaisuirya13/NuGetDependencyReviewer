@@ -6,6 +6,11 @@ using System.Threading.Tasks;
 
 namespace NuGetDependencyReviewer.Services.IServices
 {
+    public record PackageDependencySpec(
+        string TargetFramework,
+        string DependencyId,
+        string VersionRange);
+
     public record NugetPackageMetadata(
         string PackageId,
         string? Version,
@@ -13,7 +18,8 @@ namespace NuGetDependencyReviewer.Services.IServices
         string? RepositoryUrl,
         string? ReleaseNotes,
         string? NuGetPackageUrl,
-        IReadOnlyList<string>? SupportedFrameworks = null);
+        IReadOnlyList<string>? SupportedFrameworks = null,
+        IReadOnlyList<PackageDependencySpec>? PackageDependencies = null);
 
     public interface INugetPackageService
     {

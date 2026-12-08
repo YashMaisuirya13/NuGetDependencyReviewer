@@ -514,7 +514,7 @@ namespace NuGetDependencyReviewer.Services
                 ?? throw new InvalidOperationException("Failed to deserialize structured AI review response.");
         }
 
-        private static string FormatEvidenceAwareReport(EvidenceAwareReviewResult result)
+        public static string FormatEvidenceAwareReport(EvidenceAwareReviewResult result)
         {
             var sb = new StringBuilder();
             sb.AppendLine("SCANNER FINDINGS (CONFIRMED BY SCANNER):");

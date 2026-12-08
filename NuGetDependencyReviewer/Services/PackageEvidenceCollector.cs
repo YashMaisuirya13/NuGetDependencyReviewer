@@ -39,7 +39,10 @@ namespace NuGetDependencyReviewer.Services
                 NuGetPackageUrl = metadata?.NuGetPackageUrl,
                 SupportedFrameworks = metadata?.SupportedFrameworks != null
                     ? new System.Collections.Generic.List<string>(metadata.SupportedFrameworks)
-                    : new System.Collections.Generic.List<string>()
+                    : new System.Collections.Generic.List<string>(),
+                PackageDependencies = metadata?.PackageDependencies != null
+                    ? new System.Collections.Generic.List<PackageDependencySpec>(metadata.PackageDependencies)
+                    : new System.Collections.Generic.List<PackageDependencySpec>()
             };
         }
     }

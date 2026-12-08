@@ -1,7 +1,6 @@
 ﻿using NuGetDependencyReviewer.Models.Enums;
-using System;
+using NuGetDependencyReviewer.Services.IServices;
 using System.Collections.Generic;
-using System.Text;
 
 namespace NuGetDependencyReviewer.Models
 {
@@ -18,5 +17,6 @@ namespace NuGetDependencyReviewer.Models
         public string? ReleaseNotes { get; set; }
         public string? NuGetPackageUrl { get; set; }
         public List<string> SupportedFrameworks { get; set; } = new List<string>();
+        public List<PackageDependencySpec> PackageDependencies { get; set; } = new List<PackageDependencySpec>();
     }
 }
